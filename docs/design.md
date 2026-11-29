@@ -54,7 +54,7 @@ The following was decided on 2026-11-25, to keep the implementation and maintena
 | --- | --- | --- | --- |
 | Third-party modules | **Not supported**. Only the standard library and packages of the same module can be imported | golangci-lint reads dependencies from export data, and producing export data in the browser needs the compiler. Patching golangci-lint, a proxy for fetching modules or a server would all be a large burden | Importing anything outside the standard library shows an error on that import line ("package ... is not in std (only the standard library is available in the playground)"; see [4.6](#46-features-that-do-not-work-in-the-browser)) |
 | Supported browsers | **Working in Google Chrome (desktop) is enough**. Other browsers (including mobile) are not tested or supported | The PoC was verified in Chromium. This avoids the cost of investigating browser differences in WebAssembly memory usage (300–550 MB) and speed | Browsers other than Chrome show the notice "This playground is tested with Google Chrome. It may not work correctly in other browsers." Running is not blocked |
-| Go and golangci-lint versions | **Use the latest stable Go (go1.27.4) and the latest golangci-lint that supports it (v2.15.0)** | So that users can try new language features and standard library APIs. Official golangci-lint releases are sometimes built with an older Go, but the parity tests check that the results match the native build (built with the same Go) | The version selector in the toolbar shows e.g. `v2.15.0 (go1.27.4)` |
+| Go and golangci-lint versions | **Use the latest stable Go (go1.27.4) and the latest golangci-lint that supports it (v2.15.0)** | So that users can try new language features and standard library APIs. Official golangci-lint releases are sometimes built with an older Go, but the parity tests check that the results match the native build (built with the same Go). Once several versions are published, older ones keep the Go they were built with ([4.5.2](#452-which-versions-are-published)) | The version selector in the toolbar shows e.g. `v2.15.0 (go1.27.4)` |
 | Download size | **Not reduced**. The first visit downloads about 24 MB (gzipped) | Reductions (brotli on a CDN, `wasm-opt`, lazy loading of the standard library, etc.) cost a lot of work for their effect | The download progress is shown. Later visits load from the service worker's cache |
 
 ## 2. Verified facts
@@ -278,11 +278,91 @@ Future extension (Phase 3): **loading from GitHub Gist** (`/#gist=<id>`). The Gi
 
 ### 4.5 Versions
 
-- `/versions.json` lists the published versions, the default version, and the Go version and asset sizes of each version
-- Only the assets of the selected version are fetched (switching versions fetches about 24 MB for that version)
-- A scheduled job (GitHub Actions schedule) detects new releases and automatically opens a PR that builds, tests, deploys and updates `versions.json`
-  - For now, with a single version, Dependabot opens the PR that upgrades golangci-lint in `wasm/go.mod` ([section 7](#7-deployment)). CI rebuilds the assets and checks that the x/tools patches still apply, that the results match the native build and that the licenses of the new dependencies are compatible ([section 12](#12-licenses))
-- Keep roughly the latest patch release of the last N (e.g. 5) minor versions. If a share URL uses a removed version, open it with the closest version and show a warning
+What exists today: `/versions.json` lists the published versions, the default version, and the Go version and the size and SHA-256 of every file of each version. The web app fills the version selector from it, fetches only the assets of the selected version, and records the version in share URLs. But only one version (v2.15.0) is built and published, and the selector is disabled while there is only one.
+
+This section is the design for building, publishing and switching between several versions (decided on 2026-11-29; not implemented yet, Phase 3). The guiding rule: **every version is a self-contained, fixed build**, and the web app is shared by all of them, so whatever differs between versions comes from the version's own files, not from code in the web app.
+
+#### 4.5.1 What a version is
+
+A published version is a fixed set of: a golangci-lint version, a Go toolchain, the `golang.org/x/tools` that golangci-lint requires, and the x/tools patches. Everything in `v/<version>/` is built from that set alone: the WebAssembly build, `wasm_exec.js`, the standard library bundle, the pre-generated cache, the metadata (`linters.json`, `formatters.json`, `schema.json`, `build.json`), the source archive and `licenses.txt`. Nothing in these directories is shared between versions.
+
+- **The Go toolchain is part of the version**: the format of export data changes with the Go version, and an older golangci-lint (with an older x/tools) cannot read the export data of a newer Go ([section 2](#2-verified-facts)). `wasm_exec.js` must also match the Go that built the WebAssembly. So the same Go cannot be used for every version
+- **Only golangci-lint v2**: v1 has a different configuration format and lacks the command-line interface the engine relies on (`--output.json.path`, the `fmt` and `migrate` subcommands, formatters). Supporting it would need a second set of arguments and a second configuration editor. v1 configurations are handled by the migration helper instead ([1.4](#14-requirement-free-form-configuration-file-yaml))
+
+#### 4.5.2 Which versions are published
+
+- **The latest patch release of each of the last 5 minor versions**. golangci-lint has released 15 minor versions since v2.0.0 (March 2025), so 5 of them cover about half a year. Only the latest patch of a minor is kept: patch releases are bug fixes, and keeping all of them would make the site grow without bound
+- **The default** is the newest version. The selector shows `v2.15.0 (go1.27.4)` as now, with the newest one first
+- **Choosing the Go toolchain of each version**
+  - The newest version uses the latest stable Go ([1.5](#15-scope-decisions), unchanged)
+  - When a new minor version is added, the previous ones keep the toolchain they were verified with. Patch updates of golangci-lint keep it too, unless the new patch requires a newer Go. A version's Go is not changed once it is published, so the same share URL keeps giving the same results
+  - Older versions added for the first time (the initial backfill when this is implemented) use the Go their official release binary was built with (`go version -m` of the release binary), which their x/tools is known to support
+- **Size**: a browser downloads only the selected version, about 24 MB each. The site holds every published version, plus their source archives and `licenses.txt` (downloaded only on demand). GitHub Pages allows 1 GB per site. The size of a source archive has not been measured yet ([11](#11-open-questions)); if 5 versions do not fit, fewer are kept
+
+#### 4.5.3 Repository layout and build
+
+- **One module per version**: `wasm/versions/<minor>/go.mod` and `go.sum` (e.g. `wasm/versions/v2.15/`). Each requires one golangci-lint version and pins the Go toolchain with its `toolchain` line, like `wasm/go.mod` today. The directory is named after the minor version, so a patch update does not rename it; the published directory stays `v/<full version>/` (from `build.json`), so a patch update publishes `v/v2.15.1/` in place of `v/v2.15.0/`
+- **Building one version**: `wasm/build.sh <version directory>` runs the current steps ([4.3](#43-build-pipeline)) for one version, with `GOTOOLCHAIN` taken from that `go.mod`. `scripts/build-assets.sh` builds every version by default, or only the ones given (`./scripts/build-assets.sh v2.15`), so local development can build just one. `write-versions.ts` already lists every directory in `wasm/dist/v/`
+- **The tools** (`mkbundle`, `mknotices`) use only the standard library. They move to their own module (`wasm/tools/go.mod`) and run with the toolchain of the version being built (`mkbundle` must run that Go's `go list -export std`)
+- **The x/tools patches** stay shared in `wasm/xtools/`. Both only add a few lines inside one function, so they are likely to apply to every x/tools in the range. If they do not apply to the x/tools of an older version, that version directory can have its own `xtools/` (patches and overlay), which replaces the shared one for that version. A patch that does not apply fails the build, so CI notices
+- **The native build** of each version (for the metadata and the parity tests) goes to `wasm/.build/<version>/golangci-lint`
+
+#### 4.5.4 What differs between versions in the web app
+
+| What | Handling |
+| --- | --- |
+| Linter and formatter lists, JSON Schema | Already per version (`fetchCatalog`). Completion, hover, the linter dialog and the unknown-linter warnings follow the selected version. Switching versions reloads them and checks the YAML again |
+| Command-line arguments (`LINT_ARGS`, `FIX_ARGS`, `FORMAT_ARGS`, `--verbose`) | One set for all versions: they are v2 flags that every version in the range has. The parity tests run each version with the same arguments, so a version that lacks one fails in CI. If a future version changes a flag, `build.json` gets a list of features (found by running the native build at build time) and the engine picks its arguments from it. Not needed for now |
+| Unsupported features ([4.6](#46-features-that-do-not-work-in-the-browser)) | One list for all versions. A linter that a version does not have is reported by the unknown-linter warning instead. When a version is added, its unsupported features are checked again (the parity tests cover most of it) |
+| Statistics (`stats.ts`) | The verbose log may change between versions. The parser already leaves a value empty when its line is missing, so the statistics only lose detail |
+| Samples | A sample can use linters or settings that older versions do not have (e.g. `modernize`). A sample can declare the oldest version it works with on the last line of its description (`min-version: v2.6.0`). The sample selector disables it, with the reason, for older versions, and the parity tests skip it for them |
+| The `go` line of `go.mod` | A `go.mod` written for a newer Go (e.g. `go 1.27` in a share URL) may fail to type-check with a version built with an older Go (to be verified). The generated `go.mod` already uses the Go of the selected version. A `go` line newer than that Go gets a warning in the editor; the file is not rewritten ([1.4](#14-requirement-free-form-configuration-file-yaml)) |
+
+#### 4.5.5 Switching versions
+
+- **One engine at a time**: switching terminates the worker of the previous version before starting the new one (`Engine.dispose()`). Each instance uses 300–550 MB of memory. The current code does not terminate the previous worker; with a single version it never switches, but this must be fixed first
+- **Switching during a download** aborts the download (`AbortController`). The selector stays disabled while a run is in progress, as now
+- **Switching back** to a version used before loads its assets from the service worker's cache, so it costs only decompression and compilation (about 0.8 seconds, [A.5](#a5-results-in-the-browser)). The analysis cache built by earlier runs is lost; only the pre-generated cache is restored
+- The code, the configuration and the open tabs are kept. The results and markers of the previous version are cleared, since they may not hold for the new one
+- **Remembering the choice**: the selected version is saved with the draft in `localStorage`. On startup, the version of a share URL comes first, then the saved draft, then the default
+- **Share URLs of versions that are no longer published**: the snapshot keeps the full version (`v2.15.0`). When it is not published, the playground opens the closest one, in this order: the published version of the same minor (a newer patch); the oldest published version newer than it; the default. A notice says which version was used. Patch updates remove published versions routinely, so the first rule is the common case
+
+#### 4.5.6 Service worker cache
+
+Each version used adds about 25 MB to the Cache API. After a version has loaded, the page (which can use the Cache API of the same origin) deletes the cached files of versions that are no longer in `versions.json`, and of all but the 3 most recently used versions. The order of use is kept in `localStorage`; without it, only the unpublished versions are deleted.
+
+#### 4.5.7 CI and deployment
+
+```
+typecheck ────────────────────────────────────────────────┐
+unit ─────────────────────────────────────────────────────┤
+versions ─ assets (per version) ─┬─ parity (per version) ─┼─ CI success ─ deploy (main only)
+                                 └─ e2e (all versions) ───┘
+```
+
+- **`versions` job**: lists `wasm/versions/*` as the matrix of the jobs below
+- **`assets` (matrix)**: builds one version per runner. The `actions/cache` key of a version is the hash of its directory and of the shared build inputs (`wasm/build.sh`, `wasm/xtools/`, `wasm/tools/`, the engine and so on). Most pushes restore every version from the cache. A change to a shared input rebuilds every version, but in parallel on separate runners, so the wall time stays about that of one build
+- **`parity` (matrix)**: each version against its own native build, with its own Go toolchain (`setup-go` reads that version's `go.mod`)
+- **`e2e`**: downloads the assets of all versions (merged into one `wasm/dist`) and builds the site with all of them. The whole suite runs on the default version; in addition, a smoke test loads every published version and lints a sample, and a test switches versions
+- **Deployment**: the Pages artifact contains every published version. `CI success` requires every matrix job, so a site with a broken version is never deployed
+- **Removing a version** removes its directory from `wasm/versions/`; the next deployment no longer has its files, its source archive included. The GPL-3.0 requires the source only while the binary is offered ([section 12](#12-licenses))
+
+#### 4.5.8 Following new releases
+
+- **Patch releases**: Dependabot updates every version directory (`directories: ["/wasm/versions/*"]`), but only to patch releases: minor and major updates of golangci-lint are ignored (`ignore` with `update-types`), so a directory never moves to another minor version. The 7-day cooldown stays ([section 7](#7-deployment))
+- **Minor releases**: `scripts/add-version.sh <version>` creates the new directory from the newest one (`go get` the new golangci-lint, the `toolchain` of the latest stable Go, `go mod tidy`), and deletes the oldest directory beyond the 5 kept. It is run by hand (or by a coding agent) once the release is 7 days old, and the PR goes through the whole CI: the patches still apply, the results match the native build, and the licenses of new dependencies are compatible ([section 12](#12-licenses))
+- **Automating it later**: a scheduled workflow can run the same script when the Go module proxy shows a new minor that is 7 days old (the `Time` in `/@v/<version>.info`), and open the PR. PRs opened with the workflow's `GITHUB_TOKEN` do not start CI workflows, so this needs a GitHub App token. Starting with the script keeps that setup out of the first step
+- **A new Go release**: as now, the newest version's toolchain is updated by hand (together with a golangci-lint that supports it)
+
+#### 4.5.9 Alternatives considered
+
+| Alternative | Why it was not chosen |
+| --- | --- |
+| One `wasm/go.mod`, with the golangci-lint version switched at build time (`go get` in CI) | No `go.sum` is reviewed per version, builds are not reproducible from the repository, and Dependabot cannot update the versions |
+| The same Go for every version | Older golangci-lint versions cannot read the export data of a newer Go ([section 2](#2-verified-facts)) |
+| Storing built assets (GitHub Releases or a branch) instead of rebuilding them | Saves build time, but adds storage to manage, and the assets of old versions would no longer be built by the reviewed CI. The per-version cache is enough |
+| Every patch release | The site grows without bound, for bug-fix releases whose behavior is mostly the same as the latest patch |
+| Two versions loaded at once (for the comparison in Phase 3) | Doubles the memory to about 1 GB. A comparison runs the two versions one after the other on one engine instead
 
 ### 4.6 Features that do not work in the browser
 
@@ -320,7 +400,7 @@ All linting happens in the user's own browser, so the sandbox, rate limiting and
 ```
 .
 ├── wasm/                          # Build pipeline of golangci-lint for WebAssembly
-│   ├── go.mod                     # Pins the golangci-lint version and the Go toolchain
+│   ├── go.mod                     # Pins the golangci-lint version and the Go toolchain (planned: one versions/<minor>/go.mod per version, 4.5.3)
 │   ├── build.sh                   # WebAssembly, standard library bundle, metadata → dist/v/<version>/
 │   ├── xtools/
 │   │   ├── patches/               # Patches to golang.org/x/tools
@@ -377,7 +457,8 @@ All linting happens in the user's own browser, so the sandbox, rate limiting and
   - The assets are saved with `actions/cache`, keyed by a hash of the files involved in the build, and the build is skipped when nothing changed
   - **The `CI success` job**: an aggregate job that succeeds only when every job needed for deployment succeeded. Only this job is set as the required check of the `main` branch ruleset and for auto-merge (so changing the job structure does not require changing the ruleset). Required checks treat skipped jobs as successful, so `CI success` always runs even when an upstream job fails (`if: !cancelled()`) and checks that every result is `success`. `deploy` depends only on this job
   - Splitting the jobs further, one runner per Go build, was rejected: the Go build cache (`setup-go` uses a shared cache key) would be contended between jobs and more artifacts would be passed around, for little gain
-- **Dependency updates**: Dependabot (`.github/dependabot.yml`) opens weekly PRs that update golangci-lint (`wasm/go.mod`), the npm packages (`web/`) and the GitHub Actions (pinned to commit SHAs). A version is proposed only after it has been out for 7 days (cooldown), so that broken or compromised releases are likely to be noticed and pulled first. Security updates are not delayed. The CodeMirror packages are updated together (they share state such as `@codemirror/state`), and so are the minor and patch versions of the development tools and the actions. The other Go modules follow the versions golangci-lint requires and are not updated on their own. The PRs run the whole CI and are merged by hand
+- **Several versions** (planned): the `assets` and `parity` jobs become a matrix with one job per version, and E2E runs with all versions ([4.5.7](#457-ci-and-deployment))
+- **Dependency updates**: Dependabot (`.github/dependabot.yml`) opens weekly PRs that update golangci-lint (`wasm/go.mod`), the npm packages (`web/`) and the GitHub Actions (pinned to commit SHAs). A version is proposed only after it has been out for 7 days (cooldown), so that broken or compromised releases are likely to be noticed and pulled first. Security updates are not delayed. The CodeMirror packages are updated together (they share state such as `@codemirror/state`), and so are the minor and patch versions of the development tools and the actions. The other Go modules follow the versions golangci-lint requires and are not updated on their own. The PRs run the whole CI and are merged by hand. With several versions, Dependabot only proposes patch releases for each version directory, and new minor versions are added with a script ([4.5.8](#458-following-new-releases))
 - **Documentation sync**: the `unit` job runs `scripts/check-design-sync.mjs`, which fails when `docs/design.md` and `docs/design.ja.md` do not have the same heading structure (levels and section numbers)
 
 ## 8. Observability
@@ -393,7 +474,7 @@ Without a server, little information is available.
 | --- | --- | --- |
 | MemFS compatibility tests | Run the same operations on the MemFS and on `node:fs` (a temporary directory) and check that the results and error codes (`ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EBADF`, etc.) match | `npm test` (`web/test/gofs.test.ts`) |
 | Unit tests | Result normalization (position correction of `typecheck`, decoding of `SuggestedFixes`, log cleanup), txtar, share URL round trips, conversion of UTF-8 columns, detection of unsupported settings, schema navigation and validation (with a small test schema), the YAML path at the cursor, partial YAML edits (comments and formatting are kept), checking and toggling whether linters are enabled, finding the npm package of a bundled module (for `licenses.txt`), and parsing the statistics of the verbose log (Go durations, analyzers, filtered issues, the cached case) | `npm test` |
-| Parity with the native build | Lint `testdata/parity/*.txtar` and `web/examples/*.txtar` (the samples) with the native and WebAssembly builds (on Node.js) of the same version, and check that the issues (including the suggested fixes) are exactly the same. Each case also runs with `--fix`, checking that the fixed files and remaining issues match too. When the fixes of several linters conflict, golangci-lint drops some of them in an order that depends on Go map iteration, so the fixed files can differ between two runs even of the same build; only then (golangci-lint logged the conflict) is the check run again, up to 5 times, until both builds agree. 9 cases (default configuration, all linters and formatters, type errors, multiple packages, formatters, free-form configuration, nolint, gci's localmodule, auto-fixes including fixes after multibyte characters) and the 7 samples | `npm run parity` |
+| Parity with the native build | Lint `testdata/parity/*.txtar` and `web/examples/*.txtar` (the samples) with the native and WebAssembly builds (on Node.js) of the same version, and check that the issues (including the suggested fixes) are exactly the same. Each case also runs with `--fix`, checking that the fixed files and remaining issues match too. When the fixes of several linters conflict, golangci-lint drops some of them in an order that depends on Go map iteration, so the fixed files can differ between two runs even of the same build; only then (golangci-lint logged the conflict) is the check run again, up to 5 times, until both builds agree. 9 cases (default configuration, all linters and formatters, type errors, multiple packages, formatters, free-form configuration, nolint, gci's localmodule, auto-fixes including fixes after multibyte characters) and the 7 samples. With several versions, every version is checked against its own native build ([4.5.7](#457-ci-and-deployment)) | `npm run parity` |
 | E2E | With Playwright (Chromium): linting a sample and the editor markers, jumping to an issue by clicking it, free-form configuration (including `output.*`), warnings about unsupported settings, the error position for imports outside the standard library, file tabs (add, rename, delete, jumping to an issue in another file), errors from an invalid configuration, share URLs (multiple files, not running automatically), cancellation, the service worker cache (assets rebuilt by a redeployment are fetched again without a forced reload), the linter dialog (partial YAML edits), completion, warnings and hover from the schema, the samples, formatting with goimports (adding missing imports, all tabs, undo, the shortcut, files with syntax errors), fixing everything with `Fix` (undo), quick fixes (applied from the results list and from the editor popup, linting again, not applying after the code was edited), the licenses dialog (the licenses and the source archive can be downloaded), and statistics (off by default and without `--verbose`, the Stats tab after a run, the note for cached results, the switch remembered after a reload). 22 scenarios, including 2 that check how the selection on the cursor line looks in the light and dark themes | `npm run e2e` |
 | Documentation sync | `docs/design.md` and `docs/design.ja.md` have the same headings (levels and section numbers) | `node scripts/check-design-sync.mjs` |
 | CI | GitHub Actions runs the type check, the unit tests and the asset build in parallel, then the parity tests and E2E in parallel once the assets are ready ([section 7](#7-deployment)) | `.github/workflows/ci.yml` |
@@ -429,7 +510,7 @@ There are no unit tests of the in-process driver (Go) yet. Its behavior is cover
 
 ### Phase 3: More features
 
-- Multiple versions, and automatically following new releases
+- Multiple versions (the design is in [4.5](#45-versions)). In order: fix the worker not being terminated when switching versions; one module per version and the matrix CI; add the older versions; the version-related handling in the web app (falling back to the closest version, samples with a minimum version, the `go` line warning, cleaning the service worker cache); then `scripts/add-version.sh`, and later its automation
 - `Fix` (`--fix`) and quick fixes (applying `SuggestedFixes`) (done). `Format` (formatting with goimports and adding imports) was implemented earlier, after Phase 2
 - Help migrating v1 configurations to v2 (running `golangci-lint migrate` in the browser)
 - Loading from GitHub Gist
@@ -446,6 +527,10 @@ Third-party modules, supported browsers and the download size were settled in [1
 - **Heavy linter configurations**: `--default=all` takes about 7 seconds even with the cache (measured on Node). How to present the wait, and how much is acceptable
 - **Choosing the Go version**: whether to let users choose the Go version being analyzed (the `go` line of `go.mod`) separately from the golangci-lint version. The standard library bundle is needed per Go version, so for now it is fixed at "one Go per golangci-lint version"
 - **i18n**: the UI is in English only. Whether to offer other languages (e.g. Japanese)
+- **Multiple versions** ([4.5](#45-versions))
+  - Whether 5 versions fit within the 1 GB of GitHub Pages. The size of the source archive (all modules vendored) must be measured on the first build
+  - Whether a `go.mod` with a `go` line newer than the version's Go (e.g. a share URL made with go1.27 opened with a version built with go1.25) fails to type-check, and with what message. The warning in [4.5.4](#454-what-differs-between-versions-in-the-web-app) depends on it
+  - Which minor version the backfill starts from, and whether the x/tools patches apply to all of them as they are
 
 
 ## 12. Licenses
@@ -463,7 +548,7 @@ Third-party modules, supported browsers and the download size were settled in [1
   - **Corresponding source** (GPL-3.0 section 6(d)): `golangci-lint-source.tar.gz` is published next to the binary in `v/<version>/`. It contains `go.mod` / `go.sum`, every module vendored (including the patched `golang.org/x/tools`), a README with build instructions, and the playground's build script and patches. `wasm/build.sh` builds the binary from exactly this tree with `-mod=vendor` and no network access, so the archive cannot drift from the binary (rebuilding from the published archive gives a byte-identical `golangci-lint.wasm.bin`). The archive is reproducible (sorted entries, fixed timestamps), so its hash changes only with its content. This also makes the source of the MPL-2.0 modules available (MPL-2.0 section 3.2)
   - **License texts and notices**: `v/<version>/licenses.txt`, generated by `wasm/tools/mknotices` from the vendored tree, lists every module linked into the binary with its license, followed by their LICENSE, NOTICE (Apache-2.0 section 4(d)) and PATENTS files and Go's license
   - **Modification notice** (GPL-3.0 section 5(a)): golangci-lint itself is not modified, but `golang.org/x/tools` is patched. `licenses.txt` and the archive's README say so, with the date of the last change to the patches
-- **License review**: as of golangci-lint v2.15.0, the 206 modules linked into the binary are under MIT (133), Apache-2.0 (27), BSD-3-Clause (26), GPL-3.0 (7), MPL-2.0 (6), BSD-2-Clause (2), and dual or combined MIT with BSD-3-Clause (2), Apache-2.0 (2) or the Unlicense (1). All of them are compatible with the GPL-3.0. `mknotices` only accepts licenses it recognizes as compatible, and fails the build when a module has another license or none, so a golangci-lint upgrade cannot silently add one. The Vite plugin `web/scripts/licenses-plugin.ts` does the same for the npm packages bundled into the web app, and writes the web app's `licenses.txt` (the MIT license of the playground and the license files of the packages)
+- **License review**: as of golangci-lint v2.15.0, the 206 modules linked into the binary are under MIT (133), Apache-2.0 (27), BSD-3-Clause (26), GPL-3.0 (7), MPL-2.0 (6), BSD-2-Clause (2), and dual or combined MIT with BSD-3-Clause (2), Apache-2.0 (2) or the Unlicense (1). All of them are compatible with the GPL-3.0. Each published version is checked on its own (`mknotices` runs in every version's build), so adding an older version goes through the same check. `mknotices` only accepts licenses it recognizes as compatible, and fails the build when a module has another license or none, so a golangci-lint upgrade cannot silently add one. The Vite plugin `web/scripts/licenses-plugin.ts` does the same for the npm packages bundled into the web app, and writes the web app's `licenses.txt` (the MIT license of the playground and the license files of the packages)
 - **In the UI**: the `Licenses` button in the toolbar opens a dialog that links to the repository, both `licenses.txt` files and the source archive of the selected version
 
 ## Appendix A: PoC results of the WebAssembly approach
